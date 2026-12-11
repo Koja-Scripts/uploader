@@ -299576,7 +299576,6 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.run = run;
 const core = __importStar(__nccwpck_require__(37484));
-const form_data_1 = __importDefault(__nccwpck_require__(96454));
 const axios_1 = __importDefault(__nccwpck_require__(87269));
 const fs_1 = __nccwpck_require__(79896);
 const https_1 = __nccwpck_require__(65692);
@@ -300020,7 +300019,7 @@ async function sendFailureAlert(reason) {
  */
 async function uploadVersion(zipPath, assetId, ctx) {
     await (0, versions_1.prepareVersionSlot)(assetId, ctx.meta.version, ctx.cookies);
-    const versionId = await uploadZip(zipPath, assetId, ctx.chunkSize, ctx.cookies, ctx.meta);
+    const versionId = await uploadZip(zipPath, assetId, ctx.cookies, ctx.meta);
     const versions = await (0, versions_1.waitForVersion)(assetId, versionId, ctx.cookies, ctx.processingTimeout);
     if (versions && ctx.keepVersions < versions_1.PORTAL_MAX_VERSIONS) {
         await (0, versions_1.pruneVersions)(assetId, versions, versionId, ctx.keepVersions, ctx.cookies);
@@ -300088,31 +300087,20 @@ async function getZipPath(assetName, zipPath, makeZip) {
     return (0, utils_1.zipAsset)(assetName);
 }
 /**
- * Starts the re-upload process by uploading the asset in chunks.
+ * Creates a new version of the asset on the portal.
  * @param zipPath
  * @param assetId
- * @param chunkSize
  * @param cookies
  * @param meta
  * @returns {Promise<[number, number]>} The asset and new version IDs.
- * @throws If the re-upload fails due to errors in the response.
+ * @throws If the portal returns errors.
  */
-async function startReupload(zipPath, assetId, chunkSize, cookies, meta) {
-    const stats = (0, fs_1.statSync)(zipPath);
-    const totalSize = stats.size;
+async function startReupload(zipPath, assetId, cookies, meta) {
     const originalFileName = (0, path_1.basename)(zipPath);
-    const chunkCount = Math.ceil(totalSize / chunkSize);
     core.info('Starting upload ...');
-    core.debug(`Total size: ${totalSize}`);
-    core.debug(`Original file name: ${originalFileName}`);
-    core.debug(`Chunk size: ${chunkSize}`);
-    core.debug(`Chunk count: ${chunkCount}`);
     const reUploadReponse = await axios_1.default.post((0, utils_1.getUrl)('REUPLOAD', { id: assetId }), {
-        chunk_count: chunkCount,
-        chunk_size: chunkSize,
         name: originalFileName,
         original_file_name: originalFileName,
-        total_size: totalSize,
         version: meta.version,
         changelog: meta.changelog,
         release_candidate: meta.releaseCandidate
@@ -300121,61 +300109,76 @@ async function startReupload(zipPath, assetId, chunkSize, cookies, meta) {
             Cookie: cookies
         }
     });
-    if (reUploadReponse.data.errors !== null) {
+    if (reUploadReponse.data.errors) {
         core.debug(JSON.stringify(reUploadReponse.data.errors));
         throw new Error('Failed to re-upload file. See debug logs for more information.');
     }
     return [reUploadReponse.data.asset_id, reUploadReponse.data.version_id];
 }
 /**
- * Uploads a zip file in chunks to the specified asset.
+ * Uploads a zip file to a new version of the asset. The portal hands out
+ * presigned part URLs (POST .../upload), each part is PUT there and the
+ * collected ETags finalize the upload (POST .../upload/finalize).
  * @param zipPath
  * @param assetId
- * @param chunkSize.
  * @param cookies
  * @param meta
  * @returns {Promise<number>} The ID of the uploaded version.
  * @throws If the upload fails at any stage.
  */
-async function uploadZip(zipPath, assetId, chunkSize, cookies, meta) {
-    const [, versionId] = await startReupload(zipPath, assetId, chunkSize, cookies, meta);
-    let chunkIndex = 0;
-    const stats = (0, fs_1.statSync)(zipPath);
-    const totalSize = stats.size;
-    const chunkCount = Math.ceil(totalSize / chunkSize);
-    const stream = (0, fs_1.createReadStream)(zipPath, { highWaterMark: chunkSize });
-    for await (const chunk of stream) {
-        const form = new form_data_1.default();
-        form.append('chunk_id', chunkIndex);
-        form.append('chunk', chunk, {
-            filename: 'blob',
-            contentType: 'application/octet-stream'
-        });
-        await axios_1.default.post((0, utils_1.getUrl)('UPLOAD_CHUNK', { id: assetId, version_id: versionId }), form, {
-            headers: {
-                ...form.getHeaders(),
-                Cookie: cookies
-            }
-        });
-        core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`);
-        chunkIndex++;
+async function uploadZip(zipPath, assetId, cookies, meta) {
+    const [, versionId] = await startReupload(zipPath, assetId, cookies, meta);
+    const file = (0, fs_1.readFileSync)(zipPath);
+    const session = await axios_1.default.post((0, utils_1.getUrl)('UPLOAD', { id: assetId, version_id: versionId }), { size: file.length }, {
+        headers: {
+            Cookie: cookies
+        }
+    });
+    const parts = session.data.parts ?? [];
+    if (parts.length === 0) {
+        throw new Error('The portal returned no upload parts.');
     }
-    await completeUpload(assetId, versionId, cookies);
-    return versionId;
-}
-/**
- * Completes the upload process.
- * @param assetId
- * @param cookies
- * @returns {Promise<void>} Resolves when the upload is complete.
- */
-async function completeUpload(assetId, versionId, cookies) {
-    await axios_1.default.post((0, utils_1.getUrl)('COMPLETE_UPLOAD', { id: assetId, version_id: versionId }), {}, {
+    const uploaded = [];
+    for (const part of parts) {
+        const body = file.subarray(part.byte_range_start, part.byte_range_end);
+        const etag = await putPart(part.url, body);
+        uploaded.push({ part_number: part.part_number, etag });
+        core.info(`Uploaded part ${uploaded.length}/${parts.length}`);
+    }
+    await axios_1.default.post((0, utils_1.getUrl)('FINALIZE_UPLOAD', { id: assetId, version_id: versionId }), { uploaded_parts: uploaded }, {
         headers: {
             Cookie: cookies
         }
     });
     core.info('Upload completed.');
+    return versionId;
+}
+/**
+ * PUTs one part to its presigned URL, retrying server errors.
+ * @param url
+ * @param body
+ * @returns {Promise<string>} The part's ETag.
+ */
+async function putPart(url, body) {
+    let lastError;
+    for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+            const response = await axios_1.default.put(url, body, {
+                headers: { 'Content-Type': false },
+                maxBodyLength: Infinity,
+                maxContentLength: Infinity
+            });
+            const etag = response.headers['etag'];
+            if (!etag)
+                throw new Error('Part upload returned no ETag.');
+            return String(etag);
+        }
+        catch (error) {
+            lastError = error;
+            await new Promise(resolve => setTimeout(resolve, 2000 * 2 ** attempt));
+        }
+    }
+    throw lastError;
 }
 
 
@@ -300330,8 +300333,8 @@ var Urls;
     Urls["SSO_CALLBACK"] = "auth/discourse";
     Urls["ME"] = "me";
     Urls["REUPLOAD"] = "assets/{id}/re-upload";
-    Urls["UPLOAD_CHUNK"] = "assets/{id}/versions/{version_id}/upload-chunk";
-    Urls["COMPLETE_UPLOAD"] = "assets/{id}/versions/{version_id}/complete-upload";
+    Urls["UPLOAD"] = "assets/{id}/versions/{version_id}/upload";
+    Urls["FINALIZE_UPLOAD"] = "assets/{id}/versions/{version_id}/upload/finalize";
     Urls["ASSET_DETAIL"] = "assets/{id}";
     Urls["DELETE_VERSION"] = "assets/{id}/versions/{version_id}";
 })(Urls || (exports.Urls = Urls = {}));

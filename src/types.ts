@@ -1,7 +1,23 @@
 export interface ReUploadResponse {
   asset_id: number
   version_id: number
-  errors: null
+  errors?: unknown
+}
+
+export interface UploadPart {
+  part_number: number
+  url: string
+  byte_range_start: number
+  byte_range_end: number
+}
+
+export interface UploadSessionResponse {
+  parts: UploadPart[]
+}
+
+export interface UploadedPart {
+  part_number: number
+  etag: string
 }
 
 export interface Asset {
@@ -39,8 +55,8 @@ export enum Urls {
   SSO_CALLBACK = 'auth/discourse',
   ME = 'me',
   REUPLOAD = 'assets/{id}/re-upload',
-  UPLOAD_CHUNK = 'assets/{id}/versions/{version_id}/upload-chunk',
-  COMPLETE_UPLOAD = 'assets/{id}/versions/{version_id}/complete-upload',
+  UPLOAD = 'assets/{id}/versions/{version_id}/upload',
+  FINALIZE_UPLOAD = 'assets/{id}/versions/{version_id}/upload/finalize',
   ASSET_DETAIL = 'assets/{id}',
   DELETE_VERSION = 'assets/{id}/versions/{version_id}'
 }

@@ -208,7 +208,29 @@ describe('action', () => {
       .mockResolvedValueOnce({
         data: { asset_id: 42, version_id: 7, errors: null }
       } as never)
+      .mockResolvedValueOnce({
+        data: {
+          parts: [
+            {
+              part_number: 1,
+              url: 'https://storage.test/part1',
+              byte_range_start: 0,
+              byte_range_end: 1000
+            },
+            {
+              part_number: 2,
+              url: 'https://storage.test/part2',
+              byte_range_start: 1000,
+              byte_range_end: 1500
+            }
+          ]
+        }
+      } as never)
       .mockResolvedValue({ data: {} } as never)
+    const putMock = jest
+      .spyOn(axios, 'put')
+      .mockResolvedValueOnce({ headers: { etag: '"a"' } } as never)
+      .mockResolvedValueOnce({ headers: { etag: '"b"' } } as never)
     const setFailedMock = jest.spyOn(core, 'setFailed')
 
     await main.run()
@@ -218,19 +240,31 @@ describe('action', () => {
       1,
       'https://portal-api.cfx.re/v1/assets/42/re-upload',
       expect.objectContaining({
-        chunk_count: 2,
         version: '1.2.0',
         changelog: 'Notes',
         release_candidate: false
       }),
       expect.anything()
     )
-    expect(postMock).toHaveBeenLastCalledWith(
-      'https://portal-api.cfx.re/v1/assets/42/versions/7/complete-upload',
-      {},
+    expect(postMock).toHaveBeenNthCalledWith(
+      2,
+      'https://portal-api.cfx.re/v1/assets/42/versions/7/upload',
+      { size: 1500 },
       expect.anything()
     )
-    expect(postMock).toHaveBeenCalledTimes(4)
+    expect(putMock).toHaveBeenCalledTimes(2)
+    expect((putMock.mock.calls[1][1] as Buffer).length).toBe(500)
+    expect(postMock).toHaveBeenLastCalledWith(
+      'https://portal-api.cfx.re/v1/assets/42/versions/7/upload/finalize',
+      {
+        uploaded_parts: [
+          { part_number: 1, etag: '"a"' },
+          { part_number: 2, etag: '"b"' }
+        ]
+      },
+      expect.anything()
+    )
+    expect(postMock).toHaveBeenCalledTimes(3)
 
     fs.rmSync(tmp, { recursive: true, force: true })
     delete process.env.GITHUB_EVENT_PATH

@@ -1,11 +1,17 @@
 import * as core from '@actions/core'
-import FormData from 'form-data'
 import axios from 'axios'
 
-import { createReadStream, statSync } from 'fs'
+import { readFileSync } from 'fs'
 import { Agent } from 'https'
 import { basename } from 'path'
-import { ReUploadResponse, BuildOptions, VersionMeta, ZipPaths } from './types'
+import {
+  ReUploadResponse,
+  BuildOptions,
+  UploadSessionResponse,
+  UploadedPart,
+  VersionMeta,
+  ZipPaths
+} from './types'
 import { getPortalCookies } from './auth'
 import { parseHexelConfig, publishToHexel } from './hexel'
 import { syncSecrets } from './secrets'
@@ -542,13 +548,7 @@ async function uploadVersion(
 ): Promise<void> {
   await prepareVersionSlot(assetId, ctx.meta.version, ctx.cookies)
 
-  const versionId = await uploadZip(
-    zipPath,
-    assetId,
-    ctx.chunkSize,
-    ctx.cookies,
-    ctx.meta
-  )
+  const versionId = await uploadZip(zipPath, assetId, ctx.cookies, ctx.meta)
 
   const versions = await waitForVersion(
     assetId,
@@ -649,42 +649,29 @@ async function getZipPath(
 }
 
 /**
- * Starts the re-upload process by uploading the asset in chunks.
+ * Creates a new version of the asset on the portal.
  * @param zipPath
  * @param assetId
- * @param chunkSize
  * @param cookies
  * @param meta
  * @returns {Promise<[number, number]>} The asset and new version IDs.
- * @throws If the re-upload fails due to errors in the response.
+ * @throws If the portal returns errors.
  */
 async function startReupload(
   zipPath: string,
   assetId: string,
-  chunkSize: number,
   cookies: string,
   meta: VersionMeta
 ): Promise<[number, number]> {
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
   const originalFileName = basename(zipPath)
-  const chunkCount = Math.ceil(totalSize / chunkSize)
 
   core.info('Starting upload ...')
-
-  core.debug(`Total size: ${totalSize}`)
-  core.debug(`Original file name: ${originalFileName}`)
-  core.debug(`Chunk size: ${chunkSize}`)
-  core.debug(`Chunk count: ${chunkCount}`)
 
   const reUploadReponse = await axios.post<ReUploadResponse>(
     getUrl('REUPLOAD', { id: assetId }),
     {
-      chunk_count: chunkCount,
-      chunk_size: chunkSize,
       name: originalFileName,
       original_file_name: originalFileName,
-      total_size: totalSize,
       version: meta.version,
       changelog: meta.changelog,
       release_candidate: meta.releaseCandidate
@@ -696,7 +683,7 @@ async function startReupload(
     }
   )
 
-  if (reUploadReponse.data.errors !== null) {
+  if (reUploadReponse.data.errors) {
     core.debug(JSON.stringify(reUploadReponse.data.errors))
     throw new Error(
       'Failed to re-upload file. See debug logs for more information.'
@@ -707,10 +694,11 @@ async function startReupload(
 }
 
 /**
- * Uploads a zip file in chunks to the specified asset.
+ * Uploads a zip file to a new version of the asset. The portal hands out
+ * presigned part URLs (POST .../upload), each part is PUT there and the
+ * collected ETags finalize the upload (POST .../upload/finalize).
  * @param zipPath
  * @param assetId
- * @param chunkSize.
  * @param cookies
  * @param meta
  * @returns {Promise<number>} The ID of the uploaded version.
@@ -719,69 +707,40 @@ async function startReupload(
 async function uploadZip(
   zipPath: string,
   assetId: string,
-  chunkSize: number,
   cookies: string,
   meta: VersionMeta
 ): Promise<number> {
-  const [, versionId] = await startReupload(
-    zipPath,
-    assetId,
-    chunkSize,
-    cookies,
-    meta
+  const [, versionId] = await startReupload(zipPath, assetId, cookies, meta)
+
+  const file = readFileSync(zipPath)
+
+  const session = await axios.post<UploadSessionResponse>(
+    getUrl('UPLOAD', { id: assetId, version_id: versionId }),
+    { size: file.length },
+    {
+      headers: {
+        Cookie: cookies
+      }
+    }
   )
 
-  let chunkIndex = 0
-
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
-  const chunkCount = Math.ceil(totalSize / chunkSize)
-
-  const stream = createReadStream(zipPath, { highWaterMark: chunkSize })
-
-  for await (const chunk of stream) {
-    const form = new FormData()
-    form.append('chunk_id', chunkIndex)
-    form.append('chunk', chunk, {
-      filename: 'blob',
-      contentType: 'application/octet-stream'
-    })
-
-    await axios.post(
-      getUrl('UPLOAD_CHUNK', { id: assetId, version_id: versionId }),
-      form,
-      {
-        headers: {
-          ...form.getHeaders(),
-          Cookie: cookies
-        }
-      }
-    )
-
-    core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
-
-    chunkIndex++
+  const parts = session.data.parts ?? []
+  if (parts.length === 0) {
+    throw new Error('The portal returned no upload parts.')
   }
 
-  await completeUpload(assetId, versionId, cookies)
+  const uploaded: UploadedPart[] = []
 
-  return versionId
-}
+  for (const part of parts) {
+    const body = file.subarray(part.byte_range_start, part.byte_range_end)
+    const etag = await putPart(part.url, body)
+    uploaded.push({ part_number: part.part_number, etag })
+    core.info(`Uploaded part ${uploaded.length}/${parts.length}`)
+  }
 
-/**
- * Completes the upload process.
- * @param assetId
- * @param cookies
- * @returns {Promise<void>} Resolves when the upload is complete.
- */
-async function completeUpload(
-  assetId: string,
-  versionId: number,
-  cookies: string
-): Promise<void> {
   await axios.post(
-    getUrl('COMPLETE_UPLOAD', { id: assetId, version_id: versionId }),
-    {},
+    getUrl('FINALIZE_UPLOAD', { id: assetId, version_id: versionId }),
+    { uploaded_parts: uploaded },
     {
       headers: {
         Cookie: cookies
@@ -790,4 +749,32 @@ async function completeUpload(
   )
 
   core.info('Upload completed.')
+
+  return versionId
+}
+
+/**
+ * PUTs one part to its presigned URL, retrying server errors.
+ * @param url
+ * @param body
+ * @returns {Promise<string>} The part's ETag.
+ */
+async function putPart(url: string, body: Buffer): Promise<string> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const response = await axios.put(url, body, {
+        headers: { 'Content-Type': false },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity
+      })
+      const etag = response.headers['etag']
+      if (!etag) throw new Error('Part upload returned no ETag.')
+      return String(etag)
+    } catch (error) {
+      lastError = error
+      await new Promise(resolve => setTimeout(resolve, 2000 * 2 ** attempt))
+    }
+  }
+  throw lastError
 }
